@@ -22,10 +22,17 @@ logger = logging.getLogger("bikesense.engine")
 BASE_PRICE   = 65.0
 DATA_PATH = Path(os.getenv("DATA_PATH", str(Path(__file__).parent.parent / "bike_data.csv")))
 MODELS_DIR   = Path(__file__).parent.parent / "models"
-AREAS        = ["Indiranagar","Koramangala","Whitefield","Marathahalli",
-                "HSR Layout","Jayanagar","Electronic City","Hebbal"]
-BIKE_MODELS  = ["Ather 450X","Bounce Infinity","Yulu Move",
-                "Rapido Bike","Royal Enfield","Honda Activa"]
+ZONE_MAP = {
+    "Hebbal": "North", "Yelahanka": "North",
+    "Koramangala": "South", "HSR Layout": "South", "Jayanagar": "South", "Electronic City": "South",
+    "Indiranagar": "East", "Whitefield": "East", "Marathahalli": "East",
+    "Malleswaram": "West", "Rajajinagar": "West",
+    "MG Road": "Central"
+}
+AREAS        = list(ZONE_MAP.keys())
+BIKE_MODELS  = ["Ather 450X", "Ola S1 Pro", "TVS iQube", "Bajaj Chetak"]
+DEFAULT_WEIGHTS = {"Indiranagar":1.3, "Koramangala":1.2, "Whitefield":1.1, "Marathahalli":1.0, "HSR Layout":1.15, "Jayanagar":0.9, "Electronic City":0.95, "Hebbal":0.85, "Yelahanka":0.7, "Malleswaram":0.9, "Rajajinagar":0.8, "MG Road":1.4}
+DEFAULT_PRICES = {"Ather 450X": 81, "Ola S1 Pro": 75, "TVS iQube": 65, "Bajaj Chetak": 70}
 
 # SARIMA orders (grid-search optimised)
 ORDER_S  = (0,1,1);  SORDER_S = (0,1,1,24)   # hourly
@@ -56,9 +63,9 @@ class ModelEngine:
 
     # ─── Data Preparation ────────────────────────────────────────────────────
     def _load_data(self):
-        if not DATA_PATH.exists():
-            self._generate_synthetic_data()
+        self.get_synthetic_data()
         df = pd.read_csv(DATA_PATH)
+
         df["dteday"]   = pd.to_datetime(df["dteday"])
         df["hr"]       = df["hr"].astype(int)
         df["datetime"] = pd.to_datetime(df["datetime"])
@@ -72,13 +79,53 @@ class ModelEngine:
         df["month_sin"] = np.sin(2*np.pi*df["dteday"].dt.month/12)
         df["month_cos"] = np.cos(2*np.pi*df["dteday"].dt.month/12)
         self.df = df
-        logger.info(f"Data loaded: {len(df):,} rows, {df['datetime'].min().date()} → {df['datetime'].max().date()}")
+        
+        # Dynamically determine zones from data
+        if "zone" in df.columns and len(df["zone"].dropna().unique()) > 0:
+            self.dynamic_zones = list(df["zone"].dropna().unique())
+        elif "area_name" in df.columns and len(df["area_name"].dropna().unique()) > 0:
+            self.dynamic_zones = list(df["area_name"].dropna().unique())
+        else:
+            self.dynamic_zones = ["City Center"]
 
-    def _generate_synthetic_data(self):
+        # Ensure we have clean string names, some generators output "City" etc
+        self.dynamic_zones = [str(z).strip() for z in self.dynamic_zones]
+        
+        # Fallback to predefined AREAS if the dataset is just an aggregated City view
+        if len(self.dynamic_zones) == 1 and self.dynamic_zones[0] in ["City", "Bangalore"]:
+            self.dynamic_zones = AREAS
+        
+        # Equal weights for dynamic zones by default
+        self.dynamic_area_weights = {z: 1.0 for z in self.dynamic_zones}
+        
+        # Try to restore Bangalore weights ONLY if the default Bangalore data is used
+        for z in self.dynamic_zones:
+            if z in DEFAULT_WEIGHTS:
+                self.dynamic_area_weights[z] = DEFAULT_WEIGHTS[z]
+
+        # Dynamically determine models from data
+        if "bike_model" in df.columns and len(df["bike_model"].dropna().unique()) > 0:
+            models = list(df["bike_model"].dropna().unique())
+            if len(models) == 1 and models[0] == "All":
+                # If dataset is aggregated, provide standard fleet
+                self.dynamic_models = BIKE_MODELS
+            else:
+                self.dynamic_models = [str(m).strip() for m in models]
+        else:
+            self.dynamic_models = ["Standard Bike"]
+
+        self.dynamic_model_prices = {m: 65.0 for m in self.dynamic_models}
+        for m in self.dynamic_models:
+            if m in DEFAULT_PRICES:
+                self.dynamic_model_prices[m] = DEFAULT_PRICES[m]
+
+        logger.info(f"Data loaded: {len(df):,} rows. Zones: {len(self.dynamic_zones)}, Models: {len(self.dynamic_models)}")
+
+    def get_synthetic_data(self):
         """Generate enriched Bangalore bike demand dataset."""
-        logger.info("Generating synthetic Bangalore bike demand dataset...")
+        logger.info("Generating realistic Bangalore bike demand dataset...")
         np.random.seed(42)
-        weather_conditions = ["Clear","Cloudy","Light Rain","Heavy Rain","Foggy"]
+        weather_conditions = ["Clear", "Cloudy", "Light Rain", "Heavy Rain", "Foggy"]
         end_date = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
         dates = pd.date_range("2024-05-01", end_date, freq="h")
         
@@ -94,9 +141,13 @@ class ModelEngine:
         records = []
         for dt in dates:
             hr = dt.hour
-            hour_factor = 1 + 0.8*np.exp(-0.5*((hr-8)/2)**2) + 0.6*np.exp(-0.5*((hr-18)/2)**2)
-            seasonal    = 1 + 0.15*np.sin(2*np.pi*(dt.month-3)/12)
-            is_weekend  = 1 if dt.weekday()>=5 else 0
+            # Traffic patterns: Morning rush (8-11) & Evening rush (17-20)
+            rush_morning = np.exp(-0.5*((hr-9)/1.5)**2)
+            rush_evening = np.exp(-0.5*((hr-18)/1.5)**2)
+            hour_factor = 1 + 1.2 * rush_morning + 1.5 * rush_evening + 0.3 * np.exp(-0.5*((hr-13)/2)**2)
+            
+            seasonal = 1 + 0.15*np.sin(2*np.pi*(dt.month-3)/12)
+            is_weekend = 1 if dt.weekday() >= 5 else 0
             
             mm_dd = dt.strftime("%m-%d")
             event_name = "None"
@@ -104,38 +155,63 @@ class ModelEngine:
             if mm_dd in events_map:
                 event_name, event_mult = events_map[mm_dd]
             
-            weather     = np.random.choice(weather_conditions,p=[0.45,0.25,0.15,0.08,0.07])
-            wf = {"Clear":1.0,"Cloudy":0.95,"Light Rain":0.7,"Heavy Rain":0.4,"Foggy":0.85}[weather]
+            # Realistic Bangalore weather (Monsoon has more rain)
+            if dt.month in [6, 7, 8, 9]:
+                weather = np.random.choice(weather_conditions, p=[0.2, 0.3, 0.3, 0.15, 0.05])
+            else:
+                weather = np.random.choice(weather_conditions, p=[0.6, 0.25, 0.1, 0.02, 0.03])
+                
+            wf = {"Clear": 1.0, "Cloudy": 0.95, "Light Rain": 0.7, "Heavy Rain": 0.4, "Foggy": 0.85}[weather]
+            
+            # Bangalore temperature is mild (usually 18C to 34C)
+            base_temp = 25 - 3 * np.cos(2 * np.pi * (dt.month - 1) / 12)
+            daily_variation = 5 * np.sin(2 * np.pi * (hr - 8) / 24)
+            temp = round(base_temp + daily_variation + np.random.randn() * 1.5, 1)
+            temp = max(15.0, min(38.0, temp))
+            
+            # Humidity
+            hum = round(65 + 15 * np.cos(2 * np.pi * (hr - 14) / 24) + np.random.randn() * 4, 1)
+            hum = max(30.0, min(95.0, hum))
+            
+            # Windspeed
+            windspeed = round(abs(10 + 5 * np.sin(2 * np.pi * (hr - 12) / 24) + np.random.randn() * 3), 1)
+            
+            # Traffic factor directly based on rush hour
+            traffic_factor = round(0.5 + 0.5 * (rush_morning + rush_evening) + np.random.uniform(-0.1, 0.1), 2)
+            
             total = 0
             for a in AREAS:
-                aw = {"Indiranagar":1.3,"Koramangala":1.2,"Whitefield":1.1,"Marathahalli":1.0,
-                      "HSR Layout":1.15,"Jayanagar":0.9,"Electronic City":0.95,"Hebbal":0.85}[a]
+                zone = ZONE_MAP[a]
+                aw = DEFAULT_WEIGHTS[a]
                 for m in BIKE_MODELS:
-                    mw = {"Ather 450X":1.2,"Bounce Infinity":1.1,"Yulu Move":0.9,
-                          "Rapido Bike":1.0,"Royal Enfield":0.85,"Honda Activa":1.05}[m]
-                    b = 12*hour_factor*aw*mw*seasonal*(1.1 if is_weekend else 1.0)*wf*event_mult
-                    total += max(1,int(np.random.poisson(max(0.5,b))))
-            temp = round(22+8*np.sin(2*np.pi*(dt.month-1)/12)+np.random.randn()*2,1)
-            # Total inventory in the city across all models is roughly 150-200
-            # Higher 'total' (demand) means fewer 'available' bikes
-            city_inventory = 180 + np.random.randint(-10, 10)
+                    mw = {"Ather 450X": 1.2, "Ola S1 Pro": 1.1, "TVS iQube": 0.9, "Bajaj Chetak": 0.8}[m]
+                    # Slight variation in demand (cnt) to make it more realistic
+                    random_variation = np.random.uniform(0.9, 1.1)
+                    b = 10 * hour_factor * aw * mw * seasonal * (1.1 if is_weekend else 1.0) * wf * event_mult * random_variation
+                    total += max(1, int(np.random.poisson(max(0.5, b))))
+            
+            city_inventory = 350 + np.random.randint(-20, 20)
             available = max(5, city_inventory - total)
             
-            records.append({"dteday":dt.date(),"hr":hr,"datetime":dt,"cnt":total,
-                           "available_bikes": available,
-                           "temp":temp,"hum":round(60+20*np.sin(2*np.pi*(dt.month-5)/12)+np.random.randn()*5,1),
-                           "windspeed":round(abs(np.random.randn()*8),1),
-                           "traffic_factor":round(0.6+0.4*min(hour_factor/3,1)+np.random.uniform(-0.05,0.05),2),
-                           "weather_condition":weather,"holiday_flag":1 if event_name != "None" else (1 if np.random.random()<0.03 else 0),
-                           "weekend_flag":is_weekend,"area_name":"Bangalore","bike_model":"All",
-                           "event_name":event_name,
-                           "base_price":65.0,"surge_multiplier":1.0,"final_price":65.0,"zone":"City"})
+            records.append({
+                "dteday": dt.date(), "hr": hr, "datetime": dt, "cnt": total,
+                "available_bikes": available, "temp": temp, "hum": hum,
+                "windspeed": windspeed, "traffic_factor": traffic_factor,
+                "weather_condition": weather, "holiday_flag": 1 if event_name != "None" else (1 if np.random.random()<0.03 else 0),
+                "weekend_flag": is_weekend, "area_name": "Bangalore", "bike_model": "All",
+                "event_name": event_name, "base_price": 65.0, "surge_multiplier": 1.0, "final_price": 65.0,
+                "zone": "City"
+            })
+            
         df = pd.DataFrame(records)
-        p33=df.cnt.quantile(0.33); p66=df.cnt.quantile(0.66); p90=df.cnt.quantile(0.90)
-        df["surge_multiplier"]=np.where(df.cnt<p33,1.00,np.where(df.cnt<p66,1.08,np.where(df.cnt<p90,1.17,1.25)))
-        df["final_price"]=(65.0*df.surge_multiplier).round(2)
+        p33 = df.cnt.quantile(0.33)
+        p66 = df.cnt.quantile(0.66)
+        p90 = df.cnt.quantile(0.90)
+        df["surge_multiplier"] = np.where(df.cnt < p33, 1.00, np.where(df.cnt < p66, 1.08, np.where(df.cnt < p90, 1.17, 1.25)))
+        df["final_price"] = (65.0 * df.surge_multiplier).round(2)
         DATA_PATH.parent.mkdir(exist_ok=True)
-        df.to_csv(DATA_PATH,index=False)
+        df.to_csv(DATA_PATH, index=False)
+
 
     # ─── Build Time Series ────────────────────────────────────────────────────
     def _build_ts(self):
@@ -146,6 +222,11 @@ class ModelEngine:
                           surge_multiplier=("surge_multiplier","mean")).asfreq("D").interpolate("linear"))
         self.monthly_ts = (df.set_index("dteday").resample("ME").agg(
                            cnt=("cnt","sum"),surge_multiplier=("surge_multiplier","mean")))
+        # Drop the last month as it's typically incomplete (e.g., current month) 
+        # to prevent SARIMA from learning an artificial massive drop.
+        if len(self.monthly_ts) > 1:
+            self.monthly_ts = self.monthly_ts.iloc[:-1]
+
         self.p33 = df["cnt"].quantile(0.33/48)
         self.p66 = df["cnt"].quantile(0.66/48)
         self.p90 = df["cnt"].quantile(0.90/48)
@@ -239,30 +320,11 @@ class ModelEngine:
         today    = pd.Timestamp.now().normalize()
         delta    = (query_dt.normalize()-today).days
 
-        # ── Area-specific demand multipliers (realistic Bangalore zones) ────────
-        # High-demand commercial zones command premium prices due to congestion
-        AREA_WEIGHTS = {
-            "Indiranagar":    1.30,  # Premium — pubs, cafes, high footfall
-            "Koramangala":    1.22,  # High — tech offices + nightlife
-            "Whitefield":     1.12,  # Moderate-high — IT corridor
-            "Marathahalli":   1.08,  # Moderate — mix of offices & residential
-            "HSR Layout":     1.15,  # Moderate-high — startup hub
-            "Jayanagar":      0.92,  # Below avg — residential, quieter
-            "Electronic City":0.96,  # Moderate — industrial, predictable
-            "Hebbal":         0.87,  # Low — peripheral, less traffic
-        }
-        area_w = AREA_WEIGHTS.get(location, 1.0)
+        # ── Area-specific demand multipliers (dynamic) ────────
+        area_w = self.dynamic_area_weights.get(location, 1.0)
 
-        # ── Bike model base prices (realistic Bangalore rental market) ──────────
-        MODEL_BASE_PRICES = {
-            "Ather 450X":    81,   # Premium EV
-            "Bounce Infinity": 69, # Mid-tier EV
-            "Yulu Move":     45,   # Budget EV
-            "Rapido Bike":   38,   # Budget ICE
-            "Royal Enfield": 120,  # Premium ICE
-            "Honda Activa":  55,   # Standard scooter
-        }
-        model_base = MODEL_BASE_PRICES.get(bike_model, BASE_PRICE)
+        # ── Bike model base prices (dynamic) ──────────
+        model_base = self.dynamic_model_prices.get(bike_model, BASE_PRICE)
 
 
         if delta <= 7 and query_dt in self._fc_short["mean"].index:
@@ -501,9 +563,7 @@ class ModelEngine:
     def get_heatmap_data(self, target_date: str = None):
         """Return hour × location demand matrix. If target_date is given, predicts for that date."""
         df = self.df
-        area_weights = {"Indiranagar":1.3,"Koramangala":1.2,"Whitefield":1.1,
-                        "Marathahalli":1.0,"HSR Layout":1.15,"Jayanagar":0.9,
-                        "Electronic City":0.95,"Hebbal":0.85}
+        area_weights = self.dynamic_area_weights
         total_w = sum(area_weights.values())
 
         heat = {}
@@ -526,9 +586,7 @@ class ModelEngine:
                 heat = df.groupby(["area_name","hr"])["cnt"].mean().unstack("hr").fillna(0)
             else:
                 # Decompose using area weights
-                area_weights = {"Indiranagar":1.3,"Koramangala":1.2,"Whitefield":1.1,
-                                "Marathahalli":1.0,"HSR Layout":1.15,"Jayanagar":0.9,
-                                "Electronic City":0.95,"Hebbal":0.85}
+                area_weights = self.dynamic_area_weights
                 total_w = sum(area_weights.values())
                 hrly = df.groupby("hr")["cnt"].mean()
                 for area, w in area_weights.items():
@@ -571,9 +629,7 @@ class ModelEngine:
         }
 
     def get_price_recommendation(self, area: str, hour: int, is_weekend: bool = False, date: str = None) -> dict:
-        area_weights = {"Indiranagar":1.3,"Koramangala":1.2,"Whitefield":1.1,"Marathahalli":1.0,
-                        "HSR Layout":1.15,"Jayanagar":0.9,"Electronic City":0.95,"Hebbal":0.85}
-        area_w     = area_weights.get(area, 1.0)
+        area_w     = self.dynamic_area_weights.get(area, 1.0)
         hr_factor  = float(self.hourly_profile_norm[hour])
         wknd_boost = 1.1 if is_weekend else 1.0
         demand_idx = area_w * hr_factor * wknd_boost
@@ -621,9 +677,8 @@ class ModelEngine:
         last30_mask = df["dteday"] >= (df["dteday"].max()-pd.Timedelta(days=30))
         df30 = df[last30_mask]
         
-        area_weights = {"Indiranagar":1.3,"Koramangala":1.2,"Whitefield":1.1,
-                        "Marathahalli":1.0,"HSR Layout":1.15,"Jayanagar":0.9,
-                        "Electronic City":0.95,"Hebbal":0.85}
+        area_weights = self.dynamic_area_weights
+
         total_w = sum(area_weights.values())
         COMBO_SCALE = 48
         total_rides = int(df30["cnt"].sum() / COMBO_SCALE)
